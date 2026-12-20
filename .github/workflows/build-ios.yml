@@ -4,60 +4,43 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths:
+      - Enfermedades-iOS.zip
+      - .github/workflows/build-ios.yml
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
-      - name: Localizar el proyecto de Xcode
+      - name: Preparar el código y verificar los diarios locales
         run: |
-          source="$GITHUB_WORKSPACE"
-          if [[ -f "$source/Enfermedades-iOS/Enfermedades.xcodeproj/project.pbxproj" && ! -f "$source/Enfermedades.xcodeproj/project.pbxproj" ]]; then
-            source="$source/Enfermedades-iOS"
-          elif [[ ! -f "$source/Enfermedades.xcodeproj/project.pbxproj" && -f "$source/Enfermedades-iOS.zip" ]]; then
-            extraction="$(mktemp -d "$RUNNER_TEMP/enfermedades.XXXXXX")"
-            unzip -q "$source/Enfermedades-iOS.zip" -d "$extraction"
-            source="$extraction/Enfermedades-iOS"
-          fi
-          if [[ ! -f "$source/Enfermedades.xcodeproj/project.pbxproj" ]]; then
-            echo "::error::Falta el proyecto de Xcode. Sube Enfermedades-iOS.zip o la carpeta del proyecto a la rama de este workflow."
-            exit 1
-          fi
-          printf 'APP_SOURCE_DIR=%s\n' "$source" >> "$GITHUB_ENV"
-
+          unzip -q Enfermedades-iOS.zip -d "$RUNNER_TEMP/salud"
+          cd "$RUNNER_TEMP/salud/Enfermedades-iOS"
+          test -f Enfermedades/LocalMedication.swift
+          bash Checks/run.sh
+          if grep -Ei 'NSHealth|healthkit|CODE_SIGN_ENTITLEMENTS' Enfermedades/Info.plist Enfermedades.xcodeproj/project.pbxproj; then exit 1; fi
       - name: Compilar para iPhone
         run: |
           xcodebuild -version
-          xcodebuild -project "$APP_SOURCE_DIR/Enfermedades.xcodeproj" -scheme Enfermedades \
+          xcodebuild -project "$RUNNER_TEMP/salud/Enfermedades-iOS/Enfermedades.xcodeproj" -scheme Enfermedades \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
-
-      - name: Empaquetar IPA con HealthKit para SideStore
+      - name: Validar y empaquetar el IPA sin firma
         run: |
           app=ipa/Payload/Enfermedades.app
           mkdir -p ipa/Payload
           cp -R build/Build/Products/Release-iphoneos/Enfermedades.app "$app"
-          codesign --force --sign - --generate-entitlement-der \
-            --entitlements "$APP_SOURCE_DIR/Enfermedades/Enfermedades.entitlements" "$app"
-          codesign -d --entitlements - --xml "$app" > ipa/signed-entitlements.plist
-          python3 - ipa/signed-entitlements.plist <<'PY'
-          import plistlib
-          import sys
-
-          with open(sys.argv[1], "rb") as file:
-              entitlements = plistlib.load(file)
-          if entitlements.get("com.apple.developer.healthkit") is not True:
-              sys.exit("Falta el permiso de HealthKit en la firma")
-          PY
+          test -x "$app/Enfermedades"
+          xcrun otool -L "$app/Enfermedades" > "$RUNNER_TEMP/linked-frameworks.txt"
+          if grep -qi 'HealthKit.framework' "$RUNNER_TEMP/linked-frameworks.txt"; then exit 1; fi
           cd ipa
           zip -qry Enfermedades.ipa Payload
-
+          unzip -tq Enfermedades.ipa
       - uses: actions/upload-artifact@v4
         with:
           name: Enfermedades-IPA
